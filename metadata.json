@@ -1,0 +1,6 @@
+{
+  "name": "Cadence CRM",
+  "description": "Plateforme sécurisée de suivi commercial, prospection terrain mobile, objectifs mensuels, messagerie temps réel et rapports PDF automatisés.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
