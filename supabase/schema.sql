@@ -11,6 +11,18 @@ CREATE TABLE IF NOT EXISTS public.admin_auth (
   claimed_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS public.admin_accounts (
+  id TEXT PRIMARY KEY,
+  login TEXT NOT NULL UNIQUE,
+  display_name TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  salt TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS public.commercial_accounts (
   id TEXT PRIMARY KEY,
   email TEXT NOT NULL UNIQUE,
@@ -180,9 +192,11 @@ CREATE INDEX IF NOT EXISTS idx_reports_owner ON public.field_reports(owner_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_owner ON public.tasks(owner_id);
 CREATE INDEX IF NOT EXISTS idx_messages_channel ON public.chat_messages(channel_id);
 CREATE INDEX IF NOT EXISTS idx_notifications_recipient ON public.notifications(recipient_id);
+CREATE INDEX IF NOT EXISTS idx_admin_accounts_status ON public.admin_accounts(status);
 
 -- Sécurité : activer RLS sur toutes les tables (accès réservé à la clé secrète serveur)
 ALTER TABLE public.admin_auth ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.admin_accounts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.commercial_accounts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.clients ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.client_orders ENABLE ROW LEVEL SECURITY;

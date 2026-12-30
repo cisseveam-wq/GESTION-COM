@@ -1,3 +1,4 @@
+import { resolveApiUrl } from './apiBase';
 import type {
   ChatMessage,
   ClientOrder,
@@ -434,7 +435,7 @@ export async function flushOfflineQueue(
         headers['Content-Type'] = 'application/json';
       }
 
-      const res = await fetch(resolvedUrl, {
+      const res = await fetch(resolveApiUrl(resolvedUrl), {
         method: item.method,
         headers,
         body: resolvedBody !== undefined ? JSON.stringify(resolvedBody) : undefined,

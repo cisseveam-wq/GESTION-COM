@@ -22,7 +22,7 @@ import {
   getConnectedGmailEmail,
   getGmailAccessToken,
 } from '../lib/firebase';
-import { apiFetch, getAuthToken } from '../lib/apiClient';
+import { apiFetch, getAuthToken, resolveApiUrl } from '../lib/apiClient';
 import {
   ClientOrder,
   ClientRecord,
@@ -50,6 +50,7 @@ import {
   RepComparisonRechartsCard,
 } from './SalesCharts';
 import { AdminClientsActivitiesByRep } from './AdminClientsActivitiesByRep';
+import { AdminAccountsPanel } from './AdminAccountsPanel';
 import {
   clampNumber,
   clampText,
@@ -80,6 +81,7 @@ interface AdminCockpitViewProps {
 }
 
 type AdminWidgetKey =
+  | 'comptes_admins'
   | 'creation_commerciaux'
   | 'equipe_kpi'
   | 'clients_activites'
@@ -89,6 +91,7 @@ type AdminWidgetKey =
   | 'gestion_acces';
 
 const ADMIN_WIDGET_LABELS: Record<AdminWidgetKey, string> = {
+  comptes_admins: 'Comptes Administrateurs (validation mail)',
   creation_commerciaux: 'Création des comptes commerciaux',
   equipe_kpi: 'Performance consolidée par commercial (FCFA)',
   clients_activites: 'Clients & Activités par commercial',
@@ -159,6 +162,7 @@ export const AdminCockpitView: React.FC<AdminCockpitViewProps> = ({
   onBroadcastUrgentAlert,
 }) => {
   const [visibleWidgets, setVisibleWidgets] = useState<AdminWidgetKey[]>([
+    'comptes_admins',
     'creation_commerciaux',
     'equipe_kpi',
     'clients_activites',
@@ -649,7 +653,7 @@ export const AdminCockpitView: React.FC<AdminCockpitViewProps> = ({
     try {
       const token = await getApiAuthToken();
       const snapshotPayload = buildFirestorePeriodSnapshot();
-      const res = await fetch('/api/gemini/report', {
+      const res = await fetch(resolveApiUrl('/api/gemini/report'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -693,7 +697,7 @@ export const AdminCockpitView: React.FC<AdminCockpitViewProps> = ({
               customSummary || aiMarkdown || weeklyReports[0]?.summaryMarkdown || ''
             );
 
-      const res = await fetch('/api/reports/weekly-pdf', {
+      const res = await fetch(resolveApiUrl('/api/reports/weekly-pdf'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -743,7 +747,7 @@ export const AdminCockpitView: React.FC<AdminCockpitViewProps> = ({
         }),
       });
       const token = await getApiAuthToken();
-      await fetch('/api/reports/schedule-sync', {
+      await fetch(resolveApiUrl('/api/reports/schedule-sync'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -823,7 +827,7 @@ export const AdminCockpitView: React.FC<AdminCockpitViewProps> = ({
         headers['X-Gmail-Access-Token'] = gmailToken;
       }
 
-      const res = await fetch('/api/reports/send-email', {
+      const res = await fetch(resolveApiUrl('/api/reports/send-email'), {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -896,6 +900,13 @@ export const AdminCockpitView: React.FC<AdminCockpitViewProps> = ({
             </label>
           ))}
         </div>
+      )}
+
+      {visibleWidgets.includes('comptes_admins') && (
+        <AdminAccountsPanel
+          currentAdminUid={profile.uid}
+          onRefreshWorkspace={onRefresh}
+        />
       )}
 
       {visibleWidgets.includes('creation_commerciaux') && (

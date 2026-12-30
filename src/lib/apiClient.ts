@@ -1,4 +1,9 @@
 import {
+  BACKEND_UNREACHABLE_MESSAGE,
+  isHtmlContentType,
+  resolveApiUrl,
+} from './apiBase';
+import {
   enqueueMutation,
   isNetworkError,
   makeTempId,
@@ -6,12 +11,38 @@ import {
   type QueuedMutation,
 } from './offlineStore';
 
-let inMemoryToken: string | null = null;
+const SESSION_TOKEN_KEY = 'taj_session_token';
+
+function readStoredToken(): string | null {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return null;
+    const raw = window.sessionStorage.getItem(SESSION_TOKEN_KEY);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredToken(token: string | null): void {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return;
+    if (token) {
+      window.sessionStorage.setItem(SESSION_TOKEN_KEY, token);
+    } else {
+      window.sessionStorage.removeItem(SESSION_TOKEN_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+let inMemoryToken: string | null = readStoredToken();
 let currentOwnerUid: string | null = null;
 let onQueueChangedCallback: (() => void) | null = null;
 
 export function setAuthToken(token: string | null): void {
   inMemoryToken = token;
+  writeStoredToken(token);
 }
 
 export function getAuthToken(): string | null {
@@ -99,9 +130,10 @@ export async function apiFetch<T = unknown>(
     headers.set('Content-Type', 'application/json');
   }
 
+  const targetUrl = resolveApiUrl(url);
   let res: Response;
   try {
-    res = await fetch(url, {
+    res = await fetch(targetUrl, {
       ...fetchInit,
       headers,
     });
@@ -127,6 +159,8 @@ export async function apiFetch<T = unknown>(
       } catch {
         // ignore parse error
       }
+    } else if (isHtmlContentType(contentType) || res.status === 404 || res.status === 502 || res.status === 503) {
+      errorMessage = BACKEND_UNREACHABLE_MESSAGE;
     }
     throw new Error(errorMessage);
   }
@@ -134,5 +168,10 @@ export async function apiFetch<T = unknown>(
   if (contentType.includes('application/json')) {
     return (await res.json()) as T;
   }
+  if (isHtmlContentType(contentType) && url.startsWith('/api/')) {
+    throw new Error(BACKEND_UNREACHABLE_MESSAGE);
+  }
   return undefined as unknown as T;
 }
+
+export { resolveApiUrl, resolveWsUrl } from './apiBase';

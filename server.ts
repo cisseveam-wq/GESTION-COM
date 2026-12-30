@@ -1,8 +1,10 @@
 import 'dotenv/config';
 import express, { Request, Response, NextFunction } from 'express';
+import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import crypto from 'crypto';
+import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { GoogleGenAI } from '@google/genai';
 import { jsPDF } from 'jspdf';
@@ -14,6 +16,7 @@ import {
   getAdminAuthRow,
   getAdminProfile,
   getDbEngine,
+  getSecondaryAdminProfile,
   getSupabase,
   getSupabaseHost,
   getWeeklySchedule,
@@ -29,17 +32,21 @@ import {
   throwSupabaseError,
   verifyPassword,
   verifySessionToken,
+  type AdminAccountRow,
   type CommercialAccountRow,
 } from './server/db.ts';
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
+const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
+const ai = GEMINI_API_KEY
+  ? new GoogleGenAI({
+      apiKey: GEMINI_API_KEY,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    })
+  : null;
 
 interface AuthedUser {
   uid: string;
@@ -87,6 +94,20 @@ async function resolveBearerUser(token: string): Promise<AuthedUser | null> {
     };
   }
   const sb = getSupabase();
+  if (session.uid.startsWith('adm_')) {
+    const { data, error } = await sb
+      .from('admin_accounts')
+      .select('id, login, display_name, status')
+      .eq('id', session.uid)
+      .maybeSingle();
+    if (error || !data || data.status !== 'active') return null;
+    return {
+      uid: String(data.id),
+      email: 'admin@tajplast.local',
+      displayName: String(data.display_name),
+      role: 'admin',
+    };
+  }
   const { data, error } = await sb
     .from('commercial_accounts')
     .select('id, email, display_name, role, status')
@@ -536,6 +557,32 @@ async function startServer() {
 
   const app = express();
   app.set('trust proxy', 1);
+
+  // CORS support for deployments where frontend (e.g. Hostinger) and Node API live on separate origins
+  const allowedOrigins = (process.env.CORS_ORIGIN || process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  if (allowedOrigins.length > 0) {
+    app.use((req, res, next) => {
+      const origin = (req.headers.origin || '').replace(/\/+$/, '');
+      if (origin && allowedOrigins.includes(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Authorization,Content-Type,X-Gmail-Access-Token'
+        );
+      }
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+      next();
+    });
+  }
+
   app.use(express.json({ limit: '3mb' }));
 
   const server = http.createServer(app);
@@ -752,12 +799,12 @@ async function startServer() {
       const envPasscode = process.env.ADMIN_PASSCODE?.trim();
       const envLogin = process.env.ADMIN_LOGIN?.trim() || 'Admin';
 
-      if (envPasscode) {
-        const loginOk = login.toLowerCase() === envLogin.toLowerCase();
+      // 1. Check env-configured root admin
+      if (envPasscode && login.toLowerCase() === envLogin.toLowerCase()) {
         const a = Buffer.from(password);
         const b = Buffer.from(envPasscode);
         const passOk = a.length === b.length && crypto.timingSafeEqual(a, b);
-        if (!loginOk || !passOk) {
+        if (!passOk) {
           res.status(401).json({ error: 'Identifiant ou mot de passe administrateur invalide.' });
           return;
         }
@@ -772,30 +819,66 @@ async function startServer() {
         return;
       }
 
-      const claimed = await getAdminAuthRow();
-      if (!claimed) {
+      // 2. Check claimed root admin row in Supabase admin_auth
+      const claimed = !envPasscode ? await getAdminAuthRow() : undefined;
+      if (claimed && login.toLowerCase() === claimed.login.toLowerCase()) {
+        const passOk = verifyPassword(password, claimed.password_hash, claimed.salt);
+        if (!passOk) {
+          res.status(401).json({ error: 'Identifiant ou mot de passe administrateur invalide.' });
+          return;
+        }
+        const profile = await getAdminProfile();
+        profile.displayName = claimed.login;
+        const token = signSessionToken({
+          uid: 'admin_root',
+          role: 'admin',
+          displayName: claimed.login,
+          email: profile.email,
+        });
+        res.json({ token, profile });
+        return;
+      }
+
+      // 3. Check secondary admin accounts in Supabase admin_accounts
+      const sb = getSupabase();
+      const { data: secondaryRows, error: secErr } = await sb
+        .from('admin_accounts')
+        .select('id, login, display_name, password_hash, salt, status, created_by, created_at, updated_at');
+      if (!secErr && Array.isArray(secondaryRows)) {
+        const match = (secondaryRows as AdminAccountRow[]).find(
+          (r) => String(r.login || '').trim().toLowerCase() === login.toLowerCase()
+        );
+        if (match && match.password_hash && match.salt) {
+          if (!verifyPassword(password, match.password_hash, match.salt)) {
+            res.status(401).json({ error: 'Identifiant ou mot de passe administrateur invalide.' });
+            return;
+          }
+          if (match.status === 'suspended') {
+            res.status(403).json({
+              error: 'Ce compte administrateur est suspendu.',
+            });
+            return;
+          }
+          const profile = await getSecondaryAdminProfile(match);
+          const token = signSessionToken({
+            uid: match.id,
+            role: 'admin',
+            displayName: match.display_name,
+            email: profile.email,
+          });
+          res.json({ token, profile });
+          return;
+        }
+      }
+
+      if (!envPasscode && !claimed) {
         res.status(403).json({
           error: 'Veuillez d’abord initialiser le mot de passe administrateur.',
         });
         return;
       }
 
-      const loginOk = login.toLowerCase() === claimed.login.toLowerCase();
-      const passOk = verifyPassword(password, claimed.password_hash, claimed.salt);
-      if (!loginOk || !passOk) {
-        res.status(401).json({ error: 'Identifiant ou mot de passe administrateur invalide.' });
-        return;
-      }
-
-      const profile = await getAdminProfile();
-      profile.displayName = claimed.login;
-      const token = signSessionToken({
-        uid: 'admin_root',
-        role: 'admin',
-        displayName: claimed.login,
-        email: profile.email,
-      });
-      res.json({ token, profile });
+      res.status(401).json({ error: 'Identifiant ou mot de passe administrateur invalide.' });
     })
   );
 
@@ -858,6 +941,230 @@ async function startServer() {
         email: row.email,
       });
       res.json({ token, profile });
+    })
+  );
+
+  // ---------------------------------------------------------------------------
+  // Multi-Admin Account Management (direct activation)
+  // ---------------------------------------------------------------------------
+  app.get(
+    '/api/admin/admins',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (_req, res) => {
+      const envLogin = process.env.ADMIN_LOGIN?.trim();
+      const claimed = await getAdminAuthRow().catch(() => undefined);
+      const rootLogin = envLogin || claimed?.login || 'Admin';
+
+      const rootItem = {
+        id: 'admin_root',
+        login: rootLogin,
+        displayName: rootLogin,
+        status: 'active' as const,
+        isRoot: true,
+        createdBy: 'system',
+        createdAt: claimed?.claimed_at || null,
+      };
+
+      const sb = getSupabase();
+      const { data, error } = await sb
+        .from('admin_accounts')
+        .select('id, login, display_name, status, created_by, created_at, updated_at')
+        .order('created_at', { ascending: false });
+
+      if (error) {
+        if (isMissingTableError(error)) {
+          res.json({
+            admins: [rootItem],
+            tableReady: false,
+          });
+          return;
+        }
+        throwSupabaseError('listAdmins', error);
+      }
+
+      const secondary = ((data || []) as AdminAccountRow[]).map((r) => ({
+        id: r.id,
+        login: r.login,
+        displayName: r.display_name,
+        status: r.status === 'suspended' ? 'suspended' : 'active',
+        isRoot: false,
+        createdBy: r.created_by,
+        createdAt: r.created_at,
+      }));
+
+      res.json({
+        admins: [rootItem, ...secondary],
+        tableReady: true,
+      });
+    })
+  );
+
+  app.post(
+    '/api/admin/admins',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req: AuthedRequest, res) => {
+      const login = clampStr(req.body?.login, 60);
+      const displayName = clampStr(req.body?.displayName, 120);
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+      if (!login || !displayName) {
+        res.status(400).json({ error: 'Le login administrateur et le nom complet sont requis.' });
+        return;
+      }
+      if (password.length < 6 || password.length > 128) {
+        res.status(400).json({
+          error: 'Le mot de passe doit contenir au moins 6 caractères.',
+        });
+        return;
+      }
+
+      const envLogin = process.env.ADMIN_LOGIN?.trim();
+      const claimed = await getAdminAuthRow().catch(() => undefined);
+      const rootLogin = (envLogin || claimed?.login || 'Admin').toLowerCase();
+      if (login.toLowerCase() === rootLogin) {
+        res.status(409).json({
+          error: 'Ce login est déjà utilisé par le compte administrateur principal.',
+        });
+        return;
+      }
+
+      const sb = getSupabase();
+      const { data: existingList, error: listErr } = await sb
+        .from('admin_accounts')
+        .select('id, login');
+      if (listErr) throwSupabaseError('createAdmin.check', listErr);
+
+      const dup = (existingList || []).some(
+        (r) => String(r.login || '').trim().toLowerCase() === login.toLowerCase()
+      );
+      if (dup) {
+        res.status(409).json({ error: 'Un compte administrateur existe déjà avec ce login.' });
+        return;
+      }
+
+      const id = makeId('adm');
+      const { hash, salt } = hashPassword(password);
+      const now = new Date().toISOString();
+
+      const { error: insErr } = await sb.from('admin_accounts').insert({
+        id,
+        login,
+        display_name: displayName,
+        password_hash: hash,
+        salt,
+        status: 'active',
+        created_by: req.authUser!.uid,
+        created_at: now,
+        updated_at: now,
+      });
+      if (insErr) throwSupabaseError('createAdmin.insert', insErr);
+
+      broadcastRefresh('all');
+      res.status(201).json({
+        id,
+        status: 'active',
+        message: `Compte administrateur "${displayName}" créé et actif immédiatement.`,
+      });
+    })
+  );
+
+  app.patch(
+    '/api/admin/admins/:id',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const id = clampStr(req.params.id, 128);
+      if (id === 'admin_root') {
+        res.status(403).json({
+          error: 'Le compte administrateur principal ne peut pas être modifié ici.',
+        });
+        return;
+      }
+
+      const sb = getSupabase();
+      const { data: existing, error: fetchErr } = await sb
+        .from('admin_accounts')
+        .select('*')
+        .eq('id', id)
+        .maybeSingle();
+      if (fetchErr) throwSupabaseError('updateAdmin.get', fetchErr);
+      if (!existing) {
+        res.status(404).json({ error: 'Compte administrateur introuvable.' });
+        return;
+      }
+
+      let status: 'active' | 'suspended' = existing.status === 'suspended' ? 'suspended' : 'active';
+      if (req.body?.status === 'suspended' || req.body?.status === 'active') {
+        status = req.body.status;
+      }
+
+      const displayName =
+        typeof req.body?.displayName === 'string' && req.body.displayName.trim()
+          ? clampStr(req.body.displayName, 120)
+          : String(existing.display_name);
+
+      let passwordHash = String(existing.password_hash || '');
+      let salt = String(existing.salt || '');
+      let passwordUpdated = false;
+      if (req.body?.newPassword !== undefined && req.body?.newPassword !== '') {
+        if (
+          typeof req.body.newPassword !== 'string' ||
+          req.body.newPassword.length < 6 ||
+          req.body.newPassword.length > 128
+        ) {
+          res.status(400).json({
+            error: 'Le nouveau mot de passe doit contenir entre 6 et 128 caractères.',
+          });
+          return;
+        }
+        const next = hashPassword(req.body.newPassword);
+        passwordHash = next.hash;
+        salt = next.salt;
+        passwordUpdated = true;
+      }
+
+      const { error: updErr } = await sb
+        .from('admin_accounts')
+        .update({
+          display_name: displayName,
+          status,
+          password_hash: passwordHash,
+          salt,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', id);
+      if (updErr) throwSupabaseError('updateAdmin.update', updErr);
+
+      broadcastRefresh('all');
+      res.json({ updated: true, passwordUpdated });
+    })
+  );
+
+  app.delete(
+    '/api/admin/admins/:id',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req: AuthedRequest, res) => {
+      const id = clampStr(req.params.id, 128);
+      if (id === 'admin_root') {
+        res.status(403).json({
+          error: 'Le compte administrateur principal ne peut pas être supprimé.',
+        });
+        return;
+      }
+      if (id === req.authUser!.uid) {
+        res.status(400).json({
+          error: 'Vous ne pouvez pas supprimer votre propre session administrateur active.',
+        });
+        return;
+      }
+      const sb = getSupabase();
+      const { error } = await sb.from('admin_accounts').delete().eq('id', id);
+      if (error) throwSupabaseError('deleteAdmin', error);
+      broadcastRefresh('all');
+      res.json({ deleted: true });
     })
   );
 
@@ -1087,17 +1394,29 @@ async function startServer() {
       const profile =
         user.uid === 'admin_root'
           ? await getAdminProfile()
-          : await (async () => {
-              const { data: r, error } = await sb
-                .from('commercial_accounts')
-                .select(
-                  'id, email, display_name, phone, region, monthly_quota, role, status, created_by, created_at, updated_at'
-                )
-                .eq('id', user.uid)
-                .maybeSingle();
-              if (error) throwSupabaseError('sync.profile', error);
-              return r ? mapCommercialRowToProfile(r as CommercialAccountRow) : getAdminProfile();
-            })();
+          : user.uid.startsWith('adm_')
+            ? await (async () => {
+                const { data: adm, error } = await sb
+                  .from('admin_accounts')
+                  .select('id, login, display_name, status, created_by, created_at, updated_at')
+                  .eq('id', user.uid)
+                  .maybeSingle();
+                if (error) throwSupabaseError('sync.adminProfile', error);
+                return adm
+                  ? getSecondaryAdminProfile(adm as AdminAccountRow)
+                  : getAdminProfile();
+              })()
+            : await (async () => {
+                const { data: r, error } = await sb
+                  .from('commercial_accounts')
+                  .select(
+                    'id, email, display_name, phone, region, monthly_quota, role, status, created_by, created_at, updated_at'
+                  )
+                  .eq('id', user.uid)
+                  .maybeSingle();
+                if (error) throwSupabaseError('sync.profile', error);
+                return r ? mapCommercialRowToProfile(r as CommercialAccountRow) : getAdminProfile();
+              })();
 
       const [commercials, adminEntry] = await Promise.all([
         listAllCommercials(isAdmin),
@@ -2228,6 +2547,14 @@ Rédige un rapport exécutif structuré en français (sans balises de code ni d�
 3. Évolution & Signaux Terrain : faits marquants des comptes-rendus terrain, livraisons à surveiller et relances urgentes.
 4. Plan d'Action Direction : 3 à 5 recommandations chiffrées et concrètes pour la période suivante.`;
 
+      if (!ai) {
+        res.status(503).json({
+          error:
+            "Le module IA n'est pas configuré sur ce serveur (variable GEMINI_API_KEY manquante).",
+        });
+        return;
+      }
+
       const response = await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
         contents: prompt,
@@ -2551,6 +2878,10 @@ Rédige un rapport exécutif structuré en français (sans balises de code ni d�
     });
   });
 
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'Route API introuvable.' });
+  });
+
   app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     console.error('API Error:', err);
     if (!res.headersSent) {
@@ -2558,7 +2889,12 @@ Rédige un rapport exécutif structuré en français (sans balises de code ni d�
     }
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  const currentFilePath = fileURLToPath(import.meta.url);
+  const currentDir = path.dirname(currentFilePath);
+  const isCompiledServer = path.basename(currentFilePath) === 'server.js';
+  const useProductionStatic = process.env.NODE_ENV === 'production' || isCompiledServer;
+
+  if (!useProductionStatic) {
     process.env.DISABLE_HMR = 'true';
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -2573,7 +2909,11 @@ Rédige un rapport exécutif structuré en français (sans balises de code ni d�
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
+    const candidateFromFile = path.resolve(currentDir, 'dist');
+    const candidateFromCwd = path.resolve(process.cwd(), 'dist');
+    const distDir = fs.existsSync(path.join(candidateFromFile, 'index.html'))
+      ? candidateFromFile
+      : candidateFromCwd;
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));

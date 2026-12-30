@@ -334,6 +334,34 @@ export async function getAdminAuthRow(): Promise<AdminAuthRow | undefined> {
   return (data as AdminAuthRow) || undefined;
 }
 
+export interface AdminAccountRow {
+  id: string;
+  login: string;
+  display_name: string;
+  password_hash?: string;
+  salt?: string;
+  status: 'active' | 'suspended';
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export async function getSecondaryAdminProfile(row: AdminAccountRow) {
+  return {
+    uid: row.id,
+    displayName: row.display_name,
+    email: 'admin@tajplast.local',
+    role: 'admin' as const,
+    status: 'active' as const,
+    monthlyQuota: 10000000,
+    region: 'Direction Générale',
+    twoFactorEnabled: false,
+    dashboardLayout: await getDashboardLayout(row.id),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
 export async function insertAdminAuthRow(row: AdminAuthRow): Promise<void> {
   const sb = getSupabase();
   const { error } = await sb.from('admin_auth').insert(row);

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { clearGmailAccessToken } from './lib/firebase';
-import { apiFetch, getAuthToken, setAuthToken, setOfflineOwner } from './lib/apiClient';
+import { apiFetch, getAuthToken, resolveWsUrl, setAuthToken, setOfflineOwner } from './lib/apiClient';
 import {
   applyQueueOverlay,
   clearLastOfflineProfile,
@@ -34,7 +34,10 @@ const AUTO_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 
 function SalesWorkspace() {
   const [activeProfile, setActiveProfile] = useState<UserProfile | null>(null);
-  const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [sessionToken, setSessionToken] = useState<string | null>(() => getAuthToken());
+  const [restoringSession, setRestoringSession] = useState<boolean>(
+    () => Boolean(getAuthToken()) && (typeof navigator === 'undefined' || navigator.onLine)
+  );
   const [needsReauthForSync, setNeedsReauthForSync] = useState(false);
   const [showLoginModalForSync, setShowLoginModalForSync] = useState(false);
 
@@ -161,9 +164,74 @@ function SalesWorkspace() {
     [activeProfile, sessionToken, reloadPendingQueue, showSyncNotice]
   );
 
+  // Restore active session from sessionStorage token when reloading online
+  useEffect(() => {
+    if (!restoringSession) return;
+    const token = getAuthToken();
+    if (!token || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+      setRestoringSession(false);
+      return;
+    }
+
+    let cancelled = false;
+    void (async () => {
+      try {
+        const data = await apiFetch<WorkspacePayload>('/api/workspace/sync', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (cancelled) return;
+        if (data?.profile) {
+          setSessionToken(token);
+          setActiveProfile(data.profile);
+          setBaseWorkspace(data);
+          setNeedsReauthForSync(false);
+          saveLastOfflineProfile(data.profile);
+          setOfflineOwner(data.profile.uid, () => void reloadPendingQueue(data.profile!.uid));
+          setActiveTab(data.profile.role === 'admin' ? 'admin' : 'dashboard');
+          await saveCachedWorkspace(data.profile.uid, data);
+          await reloadPendingQueue(data.profile.uid);
+          const nowDate = new Date();
+          lastRefreshedMsRef.current = nowDate.getTime();
+          setLastRefreshedAt(nowDate);
+        } else {
+          setAuthToken(null);
+          setSessionToken(null);
+        }
+      } catch (err) {
+        if (cancelled) return;
+        if (isNetworkError(err)) {
+          const cachedProfile = loadLastOfflineProfile();
+          if (cachedProfile) {
+            const cached = await loadCachedWorkspace(cachedProfile.uid);
+            const queue = await getPendingMutations(cachedProfile.uid);
+            setOfflineOwner(cachedProfile.uid, () => void reloadPendingQueue(cachedProfile.uid));
+            setActiveProfile(cachedProfile);
+            if (cached) setBaseWorkspace(cached);
+            setPendingQueue(queue);
+            setFailedItems(queue.filter((q) => Boolean(q.lastError)));
+            setNeedsReauthForSync(true);
+            setActiveTab(cachedProfile.role === 'admin' ? 'admin' : 'dashboard');
+          }
+        } else {
+          setAuthToken(null);
+          setSessionToken(null);
+          clearLastOfflineProfile();
+        }
+      } finally {
+        if (!cancelled) {
+          setRestoringSession(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [restoringSession, reloadPendingQueue]);
+
   // Restore last offline snapshot ONLY when reopening without internet
   useEffect(() => {
-    if (activeProfile) return;
+    if (activeProfile || restoringSession) return;
     if (typeof navigator !== 'undefined' && navigator.onLine) return;
 
     const cachedProfile = loadLastOfflineProfile();
@@ -186,15 +254,14 @@ function SalesWorkspace() {
     return () => {
       cancelled = true;
     };
-  }, [activeProfile, reloadPendingQueue]);
+  }, [activeProfile, restoringSession, reloadPendingQueue]);
 
   // WebSocket live updates (presence, chat alerts, auto-refresh signal)
   useEffect(() => {
     if (!activeProfile || !sessionToken) return;
     if (typeof navigator !== 'undefined' && !navigator.onLine) return;
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+    const ws = new WebSocket(resolveWsUrl('/ws'));
     wsRef.current = ws;
 
     ws.onopen = () => {
@@ -481,6 +548,19 @@ function SalesWorkspace() {
       }
     };
   }, []);
+
+  if (restoringSession) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+        <div className="text-center space-y-2">
+          <div className="w-8 h-8 border-2 border-slate-300 border-t-slate-900 rounded-full animate-spin mx-auto" />
+          <p className="text-xs font-medium text-slate-600">
+            Restauration de la session en cours…
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   if (!activeProfile || !effectiveProfile || showLoginModalForSync) {
     return <AuthAnd2FAGate onAuthenticated={handleAuthenticated} />;

@@ -9,6 +9,11 @@ import {
   ShieldCheck,
   User as UserIcon,
 } from 'lucide-react';
+import {
+  BACKEND_UNREACHABLE_MESSAGE,
+  isHtmlContentType,
+  resolveApiUrl,
+} from '../lib/apiBase';
 import { UserProfile } from '../types';
 
 interface AuthAnd2FAGateProps {
@@ -31,6 +36,7 @@ export const AuthAnd2FAGate: React.FC<AuthAnd2FAGateProps> = ({
   const [selectedMenu, setSelectedMenu] = useState<'admin' | 'commercial'>('admin');
   const [adminStatus, setAdminStatus] = useState<AdminStatusResponse | null>(null);
   const [checkingStatus, setCheckingStatus] = useState(true);
+  const [apiUnavailable, setApiUnavailable] = useState(false);
 
   // Admin login / first-run setup fields
   const [adminLogin, setAdminLogin] = useState('Admin');
@@ -50,10 +56,14 @@ export const AuthAnd2FAGate: React.FC<AuthAnd2FAGateProps> = ({
     let cancelled = false;
     void (async () => {
       try {
-        const res = await fetch('/api/auth/admin-status');
-        if (!res.ok) throw new Error('status unavailable');
+        const res = await fetch(resolveApiUrl('/api/auth/admin-status'));
+        const contentType = res.headers.get('content-type') || '';
+        if (!res.ok || !contentType.includes('application/json')) {
+          throw new Error(BACKEND_UNREACHABLE_MESSAGE);
+        }
         const data = (await res.json()) as AdminStatusResponse;
         if (!cancelled) {
+          setApiUnavailable(false);
           setAdminStatus(data);
           if (data.expectedLogin) {
             setAdminLogin(data.expectedLogin);
@@ -61,6 +71,7 @@ export const AuthAnd2FAGate: React.FC<AuthAnd2FAGateProps> = ({
         }
       } catch {
         if (!cancelled) {
+          setApiUnavailable(true);
           setAdminStatus({
             envConfigured: false,
             initialized: true,
@@ -102,11 +113,16 @@ export const AuthAnd2FAGate: React.FC<AuthAnd2FAGateProps> = ({
     onPortalSelected?.('admin');
     try {
       const endpoint = isBootstrap ? '/api/auth/admin-bootstrap' : '/api/auth/admin-login';
-      const res = await fetch(endpoint, {
+      const res = await fetch(resolveApiUrl(endpoint), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ login: loginClean, password: adminPassword }),
       });
+      const contentType = res.headers.get('content-type') || '';
+      if (isHtmlContentType(contentType) || !contentType.includes('application/json')) {
+        setApiUnavailable(true);
+        throw new Error(BACKEND_UNREACHABLE_MESSAGE);
+      }
       const data = (await res.json().catch(() => ({}))) as {
         token?: string;
         profile?: UserProfile;
@@ -115,6 +131,7 @@ export const AuthAnd2FAGate: React.FC<AuthAnd2FAGateProps> = ({
       if (!res.ok || !data.token || !data.profile) {
         throw new Error(data.error || 'Identifiant ou mot de passe administrateur invalide.');
       }
+      setApiUnavailable(false);
       onAuthenticated(data.token, data.profile, 'admin');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Erreur de connexion administrateur.');
@@ -136,11 +153,16 @@ export const AuthAnd2FAGate: React.FC<AuthAnd2FAGateProps> = ({
     setSubmitting(true);
     onPortalSelected?.('commercial');
     try {
-      const res = await fetch('/api/auth/commercial-login', {
+      const res = await fetch(resolveApiUrl('/api/auth/commercial-login'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ identifier: nameClean, password: commercialPassword }),
       });
+      const contentType = res.headers.get('content-type') || '';
+      if (isHtmlContentType(contentType) || !contentType.includes('application/json')) {
+        setApiUnavailable(true);
+        throw new Error(BACKEND_UNREACHABLE_MESSAGE);
+      }
       const data = (await res.json().catch(() => ({}))) as {
         token?: string;
         profile?: UserProfile;
@@ -149,6 +171,7 @@ export const AuthAnd2FAGate: React.FC<AuthAnd2FAGateProps> = ({
       if (!res.ok || !data.token || !data.profile) {
         throw new Error(data.error || 'Nom ou mot de passe commercial invalide.');
       }
+      setApiUnavailable(false);
       onAuthenticated(data.token, data.profile, 'commercial');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Erreur de connexion commercial.');
@@ -255,7 +278,16 @@ export const AuthAnd2FAGate: React.FC<AuthAnd2FAGateProps> = ({
             </button>
           </div>
 
-          {adminStatus?.schemaReady === false && (
+          {apiUnavailable && (
+            <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 leading-relaxed space-y-1">
+              <p className="font-semibold">Serveur backend Node.js non détecté</p>
+              <p>
+                {BACKEND_UNREACHABLE_MESSAGE}
+              </p>
+            </div>
+          )}
+
+          {!apiUnavailable && adminStatus?.schemaReady === false && (
             <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 leading-relaxed space-y-1">
               <p className="font-semibold">Initialisation des tables Supabase requise</p>
               <p>
@@ -451,7 +483,7 @@ export const AuthAnd2FAGate: React.FC<AuthAnd2FAGateProps> = ({
           )}
 
           <p className="text-[11px] text-slate-500 text-center leading-relaxed">
-            Mots de passe chiffrés côté serveur (scrypt) et sessions sécurisées en mémoire.
+            Mots de passe chiffrés côté serveur (scrypt) et sessions sécurisées par jeton signé.
           </p>
         </div>
       </div>
